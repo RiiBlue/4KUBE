@@ -1,0 +1,7 @@
+# Library chart empaquetee par "helm dependency build" (Argo CD la reconstruit lui-meme)
+charts/*/charts/
+*.tgz
+
+# JAMAIS dans Git : cle privee Sealed Secrets et kubeconfig
+*sealed-secrets-key*
+kubeconfig*
