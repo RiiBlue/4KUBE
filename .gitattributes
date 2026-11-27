@@ -1,0 +1,2 @@
+# Scripts shell toujours en fins de ligne LF (sinon ils ne s'executent pas sous macOS/Linux)
+*.sh text eol=lf
