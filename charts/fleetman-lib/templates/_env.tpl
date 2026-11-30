@@ -1,8 +1,8 @@
-{{/* Variables d'environnement : valeurs simples (avec tpl) et valeurs lues dans un Secret. */}}
+{{/* Variables d'environnement : valeurs simples et valeurs lues dans un Secret. */}}
 {{- define "fleetman-lib.env" -}}
 {{- range $name, $value := .Values.env }}
 - name: {{ $name }}
-  value: {{ tpl (toString $value) $ | quote }}
+  value: {{ $value | quote }}
 {{- end }}
 {{- range .Values.envFromSecret }}
 - name: {{ .name }}
