@@ -1,0 +1,5 @@
+apiVersion: v2
+name: fleetman-lib
+description: Library chart commune aux composants Fleetman (Deployment, Service, PDB, PVC, sécurité, labels)
+type: library
+version: 0.1.0
