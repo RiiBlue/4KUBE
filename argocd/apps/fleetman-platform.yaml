@@ -1,0 +1,29 @@
+# Ressources de plateforme : namespace, NetworkPolicies, Gateway et Secret chiffré.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: fleetman-platform
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "-2"
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/RiiBlue/4KUBE.git
+    targetRevision: main
+    path: platform
+    directory:
+      recurse: true
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: fleetman
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    retry:
+      limit: 10
+      backoff:
+        duration: 10s
+        factor: 2
+        maxDuration: 3m
