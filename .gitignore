@@ -5,3 +5,6 @@ charts/*/charts/
 # JAMAIS dans Git : cle privee Sealed Secrets et kubeconfig
 *sealed-secrets-key*
 kubeconfig*
+
+# IDE
+.idea
