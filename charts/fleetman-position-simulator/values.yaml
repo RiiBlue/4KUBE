@@ -1,0 +1,19 @@
+replicaCount: 1
+image:
+  repository: supinfo4kube/position-simulator
+  tag: "1.1.0"
+env:
+  SPRING_PROFILES_ACTIVE: production-microservice
+  SPRING_ACTIVEMQ_BROKER_URL: tcp://fleetman-queue.fleetman.svc.cluster.local:61616
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    cpu: "1"
+    memory: 384Mi
+security:
+  runAsUser: 10001
+writableDirs:
+  - name: tmp
+    mountPath: /tmp
