@@ -1,0 +1,51 @@
+# Base MongoDB (version maintenue) avec volume persistant et identifiants lus dans le Secret.
+replicaCount: 1
+image:
+  repository: mongo
+  tag: "8.0.38"
+strategy:
+  type: Recreate
+ports:
+  - name: mongodb
+    containerPort: 27017
+service:
+  ports:
+    - name: mongodb
+      port: 27017
+      targetPort: mongodb
+envFromSecret:
+  - name: MONGO_INITDB_ROOT_USERNAME
+    secretName: fleetman-mongodb-credentials
+    key: username
+  - name: MONGO_INITDB_ROOT_PASSWORD
+    secretName: fleetman-mongodb-credentials
+    key: password
+resources:
+  requests:
+    cpu: 100m
+    memory: 512Mi
+  limits:
+    cpu: "1"
+    memory: 1Gi
+probes:
+  startupProbe:
+    tcpSocket:
+      port: mongodb
+    periodSeconds: 5
+    failureThreshold: 30
+  readinessProbe:
+    tcpSocket:
+      port: mongodb
+  livenessProbe:
+    tcpSocket:
+      port: mongodb
+security:
+  runAsUser: 999
+writableDirs:
+  - name: configdb
+    mountPath: /data/configdb
+  - name: tmp
+    mountPath: /tmp
+persistence:
+  mountPath: /data/db
+  size: 1Gi
