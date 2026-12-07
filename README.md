@@ -8,6 +8,33 @@ Dépôt distant : https://github.com/RiiBlue/4KUBE (privé, accès en lecture do
 ## 3. Prérequis (outils et versions figées)
 ## 4. Procédure : d'un cluster vide à l'application
 ## 5. Modifier l'application (ex. changer une image)
+
+Toute modification passe par Git : Argo CD surveille la branche `main` et applique chaque commit (vérification toutes les 30 s, `timeout.reconciliation`). Une modification faite à la main avec `kubectl` est annulée par le self-heal.
+
+Exemple : passer le position-tracker à une nouvelle version d'image.
+
+1. Récupérer la dernière version du dépôt : `git pull`.
+2. Dans `charts/fleetman-position-tracker/values.yaml`, changer le tag (toujours une version figée, jamais `latest`) :
+   ```yaml
+   image:
+     repository: supinfo4kube/position-tracker
+     tag: "1.1.0"   # remplacer par la nouvelle version
+   ```
+   Même principe pour le nombre de réplicas (`replicaCount`) ou une variable d'environnement (`env`).
+3. Vérifier les charts : `.\scripts\lint-charts.ps1` (Windows) ou `./scripts/lint-charts.sh` (macOS/Linux).
+4. Commiter et pousser :
+   ```bash
+   git commit -am "feat(tracker): passe le position-tracker en version x.y.z"
+   git push
+   ```
+5. Argo CD déploie le changement en 30 s au plus (ou immédiatement avec *Refresh* dans l'interface). Le Deployment remplace les Pods progressivement (rolling update) : un nouveau Pod doit être prêt avant que l'ancien soit arrêté, le service reste disponible.
+6. Vérifier :
+   ```bash
+   kubectl get application fleetman-position-tracker -n argocd
+   kubectl get pods -n fleetman -l app.kubernetes.io/name=fleetman-position-tracker
+   ```
+
+**Retour arrière** : `git revert <commit>` puis `git push` ; Argo CD redéploie la version précédente.
 ## 6. Choix techniques
 ### 6.1 Library chart et charts
 ### 6.2 Configuration des microservices
