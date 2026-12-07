@@ -1,0 +1,50 @@
+# Tracker qui lit les positions dans la queue, les stocke dans MongoDB et les sert par une API REST.
+replicaCount: 2
+image:
+  repository: supinfo4kube/position-tracker
+  tag: "1.1.0"
+ports:
+  - name: http
+    containerPort: 8080
+service:
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+env:
+  SPRING_PROFILES_ACTIVE: production-microservice
+  SPRING_ACTIVEMQ_BROKER_URL: tcp://fleetman-queue.fleetman.svc.cluster.local:61616
+  SPRING_DATA_MONGODB_HOST: fleetman-mongodb.fleetman.svc.cluster.local
+  SPRING_DATA_MONGODB_AUTHENTICATIONDATABASE: admin
+envFromSecret:
+  - name: SPRING_DATA_MONGODB_USERNAME
+    secretName: fleetman-mongodb-credentials
+    key: username
+  - name: SPRING_DATA_MONGODB_PASSWORD
+    secretName: fleetman-mongodb-credentials
+    key: password
+resources:
+  requests:
+    cpu: 100m
+    memory: 384Mi
+  limits:
+    cpu: "1"
+    memory: 512Mi
+probes:
+  startupProbe:
+    tcpSocket:
+      port: http
+    periodSeconds: 5
+    failureThreshold: 30
+  readinessProbe:
+    httpGet:
+      path: /vehicles/
+      port: http
+  livenessProbe:
+    tcpSocket:
+      port: http
+security:
+  runAsUser: 10001
+writableDirs:
+  - name: tmp
+    mountPath: /tmp
