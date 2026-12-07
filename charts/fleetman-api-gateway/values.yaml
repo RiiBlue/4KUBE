@@ -1,0 +1,41 @@
+# API appelée par la web-app, qui relaie les requêtes vers le position-tracker.
+replicaCount: 2
+image:
+  repository: supinfo4kube/api-gateway
+  tag: "1.1.0"
+ports:
+  - name: http
+    containerPort: 8080
+service:
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+env:
+  SPRING_PROFILES_ACTIVE: production-microservice
+  POSITION_TRACKER_URL: http://fleetman-position-tracker.fleetman.svc.cluster.local:8080
+resources:
+  requests:
+    cpu: 100m
+    memory: 384Mi
+  limits:
+    cpu: "1"
+    memory: 512Mi
+probes:
+  startupProbe:
+    tcpSocket:
+      port: http
+    periodSeconds: 5
+    failureThreshold: 30
+  readinessProbe:
+    httpGet:
+      path: /
+      port: http
+  livenessProbe:
+    tcpSocket:
+      port: http
+security:
+  runAsUser: 10001
+writableDirs:
+  - name: tmp
+    mountPath: /tmp

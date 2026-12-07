@@ -1,0 +1,8 @@
+apiVersion: v2
+name: fleetman-api-gateway
+type: application
+version: 0.1.0
+dependencies:
+  - name: fleetman-lib
+    version: 0.1.0
+    repository: file://../fleetman-lib
