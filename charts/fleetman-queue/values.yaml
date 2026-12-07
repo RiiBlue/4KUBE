@@ -1,0 +1,43 @@
+# Queue ActiveMQ qui transmet les positions du simulator au tracker.
+replicaCount: 1
+image:
+  repository: supinfo4kube/queue
+  tag: "1.1.0"
+ports:
+  - name: openwire
+    containerPort: 61616
+service:
+  ports:
+    - name: openwire
+      port: 61616
+      targetPort: openwire
+env:
+  ACTIVEMQ_OPTS_MEMORY: "-Xms128M -Xmx384M"
+resources:
+  requests:
+    cpu: 100m
+    memory: 512Mi
+  limits:
+    cpu: "1"
+    memory: 768Mi
+probes:
+  startupProbe:
+    tcpSocket:
+      port: openwire
+    periodSeconds: 5
+    failureThreshold: 36
+  readinessProbe:
+    tcpSocket:
+      port: openwire
+  livenessProbe:
+    tcpSocket:
+      port: openwire
+security:
+  runAsUser: 10001
+writableDirs:
+  - name: data
+    mountPath: /apache-activemq-5.17.3/data
+  - name: activemq-tmp
+    mountPath: /apache-activemq-5.17.3/tmp
+  - name: tmp
+    mountPath: /tmp
