@@ -1,3 +1,4 @@
+# Simulateur qui envoie des positions de véhicules à la queue.
 replicaCount: 1
 image:
   repository: supinfo4kube/position-simulator
