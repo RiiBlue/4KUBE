@@ -1,0 +1,25 @@
+# queue : appelée par le simulator et le tracker.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: queue
+  namespace: fleetman
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: fleetman-queue
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: fleetman-position-simulator
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: fleetman-position-tracker
+      ports:
+        - protocol: TCP
+          port: 61616
+  egress: []
