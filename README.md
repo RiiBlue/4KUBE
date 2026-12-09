@@ -94,3 +94,47 @@ Test : arrêt brutal du worker qui porte MongoDB (`docker stop <worker>`), obser
 Conclusion : la persistance de MongoDB est assurée, pas sa haute disponibilité (1 seul réplica, volume lié à un nœud). C'est la limite du stockage local de kind (voir 6.3).
 
 ## 8. Preuves de fonctionnement
+
+### Profil restricted, non-root, lecture seule
+
+Un Pod qui tourne en root est refusé par le namespace `fleetman` :
+
+```text
+> kubectl run root-test -n fleetman --image=nginx:1.27
+Error from server (Forbidden): pods "root-test" is forbidden: violates PodSecurity "restricted:latest": allowPrivilegeEscalation != false (...), unrestricted capabilities (...), runAsNonRoot != true (...), seccompProfile (...)
+```
+
+Aucun Pod existant ne viole le profil (changer la version force Kubernetes à réévaluer les Pods ; aucun `Warning`) :
+
+```text
+> kubectl label --dry-run=server --overwrite namespace fleetman pod-security.kubernetes.io/enforce-version=v1.37
+namespace/fleetman labeled (server dry run)
+```
+
+La web-app tourne avec l'utilisateur `nginx` (UID 100), sur un système de fichiers en lecture seule :
+
+```text
+> kubectl exec -n fleetman deploy/fleetman-web-app -- id
+uid=100(nginx) gid=101(nginx) groups=100(users),101(nginx)
+> kubectl exec -n fleetman deploy/fleetman-web-app -- touch /etc/test
+touch: /etc/test: Read-only file system
+command terminated with exit code 1
+```
+
+### NetworkPolicies : tout interdit sauf les flux nécessaires
+
+Depuis un Pod web-app, seul l'appel à l'api-gateway passe ; MongoDB, la queue et Internet sont bloqués :
+
+```text
+> kubectl exec -n fleetman deploy/fleetman-web-app -- wget -T 3 -qO- http://fleetman-api-gateway:8080/
+<p>Fleetman API Gateway at 2023 EditionWed Dec 09 16:33:46 UTC 2026</p>
+> kubectl exec -n fleetman deploy/fleetman-web-app -- nc -z -w 3 fleetman-mongodb 27017
+command terminated with exit code 1
+> kubectl exec -n fleetman deploy/fleetman-web-app -- nc -z -w 3 fleetman-queue 61616
+command terminated with exit code 1
+> kubectl exec -n fleetman deploy/fleetman-web-app -- wget -T 3 -qO- http://example.com
+wget: download timed out
+command terminated with exit code 1
+```
+
+Avec les NetworkPolicies en place, l'application reste accessible sur http://localhost:30080 et l'API renvoie des positions à jour.
