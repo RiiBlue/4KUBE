@@ -1,0 +1,14 @@
+# Route de la Gateway vers la web-app.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: fleetman-web-app
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+spec:
+  parentRefs:
+    - name: fleetman-gateway
+  rules:
+    - backendRefs:
+        - name: fleetman-web-app
+          port: 80

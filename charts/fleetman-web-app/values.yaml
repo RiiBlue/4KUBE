@@ -1,0 +1,44 @@
+# Application web (nginx) exposée uniquement par la Gateway.
+replicaCount: 2
+image:
+  repository: supinfo4kube/web-app
+  tag: "1.1.0"
+ports:
+  - name: http
+    containerPort: 8080
+service:
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 500m
+    memory: 128Mi
+probes:
+  readinessProbe:
+    httpGet:
+      path: /
+      port: http
+  livenessProbe:
+    httpGet:
+      path: /
+      port: http
+security:
+  runAsUser: 100
+writableDirs:
+  - name: tmp
+    mountPath: /tmp
+  - name: nginx-cache
+    mountPath: /var/cache/nginx
+extraVolumes:
+  - name: nginx-conf
+    configMap:
+      name: fleetman-web-app-nginx
+extraVolumeMounts:
+  - name: nginx-conf
+    mountPath: /etc/nginx/nginx.conf
+    subPath: nginx.conf
