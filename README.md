@@ -78,7 +78,47 @@ kubectl create secret generic fleetman-mongodb-credentials -n fleetman \
 ```
 
 ### 6.4 Sécurité : moindre privilège et Pod Security Standards
+
+**Profil restricted** : le namespace `fleetman` (`platform/namespace/namespace.yaml`) porte les labels Pod Security Admission `enforce`, `audit` et `warn` au niveau `restricted`. Un Pod non conforme est refusé à la création (preuve en section 8).
+
+**securityContext commun**, écrit une seule fois dans la library chart (`_security.tpl`) et appliqué à tous les Pods :
+
+| Paramètre | Effet |
+|---|---|
+| `runAsNonRoot: true` + `runAsUser` | jamais root ; UID propre à chaque image : **10001** (Java : simulator, tracker, api-gateway, queue), **100** (`nginx`, web-app), **999** (`mongodb`) |
+| `allowPrivilegeEscalation: false` | un processus ne peut pas gagner plus de droits que son parent |
+| `capabilities.drop: [ALL]` | aucune capacité Linux |
+| `readOnlyRootFilesystem: true` | système de fichiers en lecture seule ; seuls les dossiers où l'image écrit sont montés en `emptyDir` (`writableDirs` : `/tmp` partout, `/var/cache/nginx` pour la web-app, `data` et `tmp` d'ActiveMQ pour la queue, `/data/configdb` pour MongoDB) |
+| `seccompProfile: RuntimeDefault` | filtre des appels système par défaut du runtime |
+
+**web-app** : nginx écoute sur le port 80, interdit à un utilisateur non-root. Son `nginx.conf` est remplacé par une ConfigMap montée par-dessus (`subPath`) : écoute sur 8080, fichiers temporaires dans `/tmp`, API appelée dans le namespace `fleetman`.
+
 ### 6.5 Réseau : NetworkPolicies et Gateway API
+
+**Point d'entrée unique : la Gateway API** (Envoy Gateway 1.10.0, `argocd/apps/envoy-gateway.yaml`, vague -3).
+
+- `GatewayClass` `fleetman-envoy` : la classe gérée par Envoy Gateway ;
+- `Gateway` `fleetman-gateway` (`platform/gateway/gateway.yaml`) : écoute en HTTP sur le port 80 et n'accepte que les routes du namespace `fleetman` ;
+- `HTTPRoute` `fleetman-web-app` (dans le chart de la web-app) : tout le trafic va au Service `fleetman-web-app`. La web-app relaie `/api/` vers l'api-gateway ;
+- `EnvoyProxy` : 2 Pods Envoy sur 2 nœuds différents (+ PDB), et le Service `fleetman-gateway-envoy` en **NodePort 30080**, publié par kind sur `http://localhost:30080`. Sur kind, un LoadBalancer resterait `<pending>`. `externalTrafficPolicy: Cluster` : le control-plane, qui porte le port mais aucun Pod Envoy, relaie le trafic ;
+- le contrôleur Envoy Gateway tourne aussi en 2 réplicas : avec un seul, si son nœud tombe, les proxys gardent une configuration périmée.
+
+Tous les autres Services sont en `ClusterIP` : rien n'est joignable de l'extérieur sans passer par la Gateway.
+
+Chemin d'une requête : `localhost:30080` → control-plane (NodePort) → Pod Envoy → web-app → api-gateway → position-tracker → MongoDB.
+
+**NetworkPolicies** (`platform/network-policies/`) : par défaut, un namespace n'isole pas le réseau. On interdit tout le trafic entrant et sortant (`00-default-deny.yaml`, sauf le DNS), puis chaque flux nécessaire est autorisé **des deux côtés** : en sortie chez l'appelant et en entrée chez l'appelé (un fichier par composant).
+
+| Source | Destination | Port |
+|---|---|---|
+| Pods Envoy (`envoy-gateway-system`) | web-app | 8080 |
+| web-app | api-gateway | 8080 |
+| api-gateway | position-tracker | 8080 |
+| position-tracker | queue / mongodb | 61616 / 27017 |
+| position-simulator | queue | 61616 |
+| tous les Pods | DNS du cluster (`kube-dns`) | 53 UDP/TCP |
+
+Les ports sont ceux des conteneurs, pas ceux des Services. La queue et MongoDB n'appellent personne ; le simulator n'est appelé par personne ; aucun Pod ne sort vers Internet.
 ### 6.6 GitOps avec Argo CD
 ## 7. Résistance à la perte d'un nœud worker
 
@@ -138,3 +178,22 @@ command terminated with exit code 1
 ```
 
 Avec les NetworkPolicies en place, l'application reste accessible sur http://localhost:30080 et l'API renvoie des positions à jour.
+
+### Gateway, seul point d'entrée
+
+```text
+> kubectl get gateway,httproute -n fleetman
+NAME                                                 CLASS            ADDRESS      PROGRAMMED   AGE
+gateway.gateway.networking.k8s.io/fleetman-gateway   fleetman-envoy   172.19.0.8   True         16m
+
+NAME                                                   HOSTNAMES   AGE
+httproute.gateway.networking.k8s.io/fleetman-web-app               15m
+```
+
+Seul le Service d'Envoy est exposé hors du cluster (tous les autres sont en `ClusterIP`) :
+
+```text
+> kubectl get svc -A --field-selector spec.type=NodePort
+NAMESPACE              NAME                     TYPE       CLUSTER-IP     EXTERNAL-IP   PORT(S)        AGE
+envoy-gateway-system   fleetman-gateway-envoy   NodePort   10.96.48.210   <none>        80:30080/TCP   16m
+```
