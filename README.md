@@ -153,6 +153,22 @@ Les ports sont ceux des conteneurs, pas ceux des Services. La queue et MongoDB n
 ### 6.6 GitOps avec Argo CD
 ## 7. Résistance à la perte d'un nœud worker
 
+### Composants sans état
+
+| Composant | Réplicas | Ce qui se passe si son nœud tombe |
+|---|---|---|
+| web-app, api-gateway, position-tracker | 2, sur des nœuds différents (+ PDB `minAvailable: 1`) | l'autre réplica continue de répondre ; un remplaçant est créé 30 s après `NotReady` |
+| position-simulator | 1, sans PDB (il bloquerait le drain) | recréé 30 s après `NotReady` ; les positions reprennent ensuite |
+| Pods Envoy, contrôleur Envoy Gateway | 2, sur des nœuds différents | la Gateway reste joignable |
+
+La répartition vient de la `topologySpreadConstraint` de la library chart. Les 30 s viennent des tolérances `not-ready` et `unreachable` qu'elle ajoute (5 minutes par défaut).
+
+Test : arrêt brutal de `fleetman-worker` (`docker stop`), qui portait un réplica de la web-app, de l'api-gateway et du tracker ainsi que le simulator. Pendant ce temps, une requête par seconde passe par la Gateway (`docs/ha-arret-worker.log`). Le nœud passe `NotReady` au bout de 51 s et les remplaçants arrivent au bout de 81 s. Il y a 12 échecs, tous avant le `NotReady` : tant que le nœud n'est pas déclaré perdu, ses Pods restent dans les Services et reçoivent encore une partie du trafic. Ensuite, toutes les requêtes passent, avant même l'arrivée des remplaçants. Les Pods du nœud arrêté restent `Terminating` jusqu'à son retour, car personne ne peut confirmer leur arrêt.
+
+Un `kubectl drain` (maintenance planifiée) ne provoque aucun échec : les Pods sont évincés proprement et le PDB garde toujours un réplica disponible.
+
+Après le retour du nœud, les Pods ne se répartissent pas d'eux-mêmes. On supprime un par un ceux qui sont regroupés (`kubectl delete pod`), et le Deployment les recrée sur le nœud libre. On n'utilise pas `kubectl rollout restart`, qu'Argo CD annulerait.
+
 ### Sort de MongoDB et de la queue
 
 Test : arrêt brutal du worker qui porte MongoDB (`docker stop <worker>`), observation pendant 3 minutes, puis `docker start <worker>`.
@@ -165,6 +181,105 @@ Test : arrêt brutal du worker qui porte MongoDB (`docker stop <worker>`), obser
 Conclusion : la persistance de MongoDB est assurée, pas sa haute disponibilité (1 seul réplica, volume lié à un nœud). C'est la limite du stockage local de kind (voir 6.3).
 
 ## 8. Preuves de fonctionnement
+
+### Application déployée
+
+Cluster recréé de zéro le 11/12 (kind, Argo CD, puis `kubectl apply -f bootstrap/root-app.yaml`). Ce cluster n'a pas la clé privée Sealed Secrets : le Secret MongoDB a été créé à la main (voir 6.3). C'est pourquoi `fleetman-platform`, et donc `root`, restent `Degraded`.
+
+```text
+> kubectl get applications -n argocd
+NAME                          SYNC STATUS   HEALTH STATUS
+envoy-gateway                 Synced        Healthy
+fleetman-api-gateway          Synced        Healthy
+fleetman-mongodb              Synced        Healthy
+fleetman-platform             Synced        Degraded
+fleetman-position-simulator   Synced        Healthy
+fleetman-position-tracker     Synced        Healthy
+fleetman-queue                Synced        Healthy
+fleetman-web-app              Synced        Healthy
+root                          Synced        Degraded
+sealed-secrets                Synced        Healthy
+
+> kubectl get pods -n fleetman -o wide
+NAME                                           READY   STATUS    RESTARTS   AGE   IP            NODE               NOMINATED NODE   READINESS GATES
+fleetman-api-gateway-744d8fb64d-5b474          1/1     Running   0          23m   10.244.1.9    fleetman-worker    <none>           <none>
+fleetman-api-gateway-744d8fb64d-p52lf          1/1     Running   0          41m   10.244.3.8    fleetman-worker2   <none>           <none>
+fleetman-mongodb-6fcdbdb6c9-fhw2j              1/1     Running   0          41m   10.244.3.9    fleetman-worker2   <none>           <none>
+fleetman-position-simulator-6774b95bfc-cgwhf   1/1     Running   0          28m   10.244.3.12   fleetman-worker2   <none>           <none>
+fleetman-position-tracker-5f6b79b4cd-rqtzv     1/1     Running   0          28m   10.244.3.11   fleetman-worker2   <none>           <none>
+fleetman-position-tracker-5f6b79b4cd-s5dxw     1/1     Running   0          23m   10.244.1.11   fleetman-worker    <none>           <none>
+fleetman-queue-7cb5fbd6bf-fmxjr                1/1     Running   0          23m   10.244.1.8    fleetman-worker    <none>           <none>
+fleetman-web-app-5497ddbf4-gwn58               1/1     Running   0          22m   10.244.2.11   fleetman-worker3   <none>           <none>
+fleetman-web-app-5497ddbf4-ljtmr               1/1     Running   0          23m   10.244.1.7    fleetman-worker    <none>           <none>
+fleetman-web-app-5497ddbf4-lpb7r               1/1     Running   0          28m   10.244.3.10   fleetman-worker2   <none>           <none>
+```
+
+La web-app sur http://localhost:30080 :
+
+![Web-app Fleetman](docs/web-app.png)
+
+### Perte d'un worker
+
+Arrêt brutal de `fleetman-worker` à 22:36:16, avec une requête par seconde à travers la Gateway (délai de 3 s). Tous les échecs ont lieu avant le passage du nœud en `NotReady` (22:37:07) :
+
+```text
+> Select-String ECHEC docs/ha-arret-worker.log
+docs\ha-arret-worker.log:18:22:36:23 ECHEC
+docs\ha-arret-worker.log:19:22:36:24 ECHEC
+docs\ha-arret-worker.log:20:22:36:28 ECHEC
+docs\ha-arret-worker.log:21:22:36:32 ECHEC
+docs\ha-arret-worker.log:22:22:36:37 ECHEC
+docs\ha-arret-worker.log:23:22:36:41 ECHEC
+docs\ha-arret-worker.log:24:22:36:45 ECHEC
+docs\ha-arret-worker.log:25:22:36:49 ECHEC
+docs\ha-arret-worker.log:26:22:36:53 ECHEC
+docs\ha-arret-worker.log:27:22:36:57 ECHEC
+docs\ha-arret-worker.log:29:22:37:03 ECHEC
+docs\ha-arret-worker.log:30:22:37:07 ECHEC
+```
+
+Pendant la panne, les réplicas perdus ont été recréés sur les deux autres workers :
+
+```text
+> kubectl get pods -n fleetman -o wide
+NAME                                           READY   STATUS        RESTARTS   AGE    IP            NODE               NOMINATED NODE   READINESS GATES
+fleetman-api-gateway-744d8fb64d-2fpll          1/1     Running       0          107s   10.244.2.10   fleetman-worker3   <none>           <none>
+fleetman-api-gateway-744d8fb64d-p52lf          1/1     Running       0          14m    10.244.3.8    fleetman-worker2   <none>           <none>
+fleetman-api-gateway-744d8fb64d-vr549          1/1     Terminating   0          14m    10.244.1.9    fleetman-worker    <none>           <none>
+fleetman-position-tracker-5f6b79b4cd-2r9dr     1/1     Terminating   0          14m    10.244.1.7    fleetman-worker    <none>           <none>
+fleetman-position-tracker-5f6b79b4cd-qzp8t     1/1     Running       0          14m    10.244.2.7    fleetman-worker3   <none>           <none>
+fleetman-position-tracker-5f6b79b4cd-rqtzv     1/1     Running       0          107s   10.244.3.11   fleetman-worker2   <none>           <none>
+(...)
+```
+
+Drain de `fleetman-worker3`, avec la même boucle de requêtes (`docs/ha-drain.log`) :
+
+```text
+> kubectl drain fleetman-worker3 --ignore-daemonsets --delete-emptydir-data
+node/fleetman-worker3 cordoned
+Warning: ignoring DaemonSet-managed Pods: kube-system/kindnet-kl7pg, kube-system/kube-proxy-rjncl
+evicting pod argocd/argocd-repo-server-76c687f9cf-glxrs
+evicting pod argocd/argocd-redis-7844f8bd47-zcpjf
+evicting pod fleetman/fleetman-api-gateway-744d8fb64d-2fpll
+evicting pod fleetman/fleetman-position-tracker-5f6b79b4cd-qzp8t
+evicting pod envoy-gateway-system/envoy-fleetman-fleetman-gateway-31b1028c-855cf58b48-6tlk9
+evicting pod envoy-gateway-system/envoy-gateway-88496f9d9-4zq7w
+evicting pod fleetman/fleetman-queue-7cb5fbd6bf-w5krj
+evicting pod fleetman/fleetman-web-app-5497ddbf4-z525s
+pod/fleetman-api-gateway-744d8fb64d-2fpll evicted
+pod/argocd-redis-7844f8bd47-zcpjf evicted
+pod/argocd-repo-server-76c687f9cf-glxrs evicted
+pod/fleetman-queue-7cb5fbd6bf-w5krj evicted
+pod/envoy-gateway-88496f9d9-4zq7w evicted
+pod/fleetman-position-tracker-5f6b79b4cd-qzp8t evicted
+pod/fleetman-web-app-5497ddbf4-z525s evicted
+pod/envoy-fleetman-fleetman-gateway-31b1028c-855cf58b48-6tlk9 evicted
+node/fleetman-worker3 drained
+
+> Select-String ECHEC docs/ha-drain.log
+> (Get-Content docs/ha-drain.log).Count
+49
+```
 
 ### Profil restricted, non-root, lecture seule
 
