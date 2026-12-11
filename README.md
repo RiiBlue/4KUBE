@@ -9,35 +9,66 @@ Dépôt distant : https://github.com/RiiBlue/4KUBE (privé, accès en lecture do
 ## 4. Procédure : d'un cluster vide à l'application
 ## 5. Modifier l'application (ex. changer une image)
 
-Toute modification passe par Git : Argo CD surveille la branche `main` et applique chaque commit (vérification toutes les 30 s, `timeout.reconciliation`). Une modification faite à la main avec `kubectl` est annulée par le self-heal.
+Tout passe par Git : Argo CD surveille la branche `main` et applique chaque nouveau commit (il vérifie toutes les 30 s, `timeout.reconciliation`). Inutile de modifier le cluster à la main avec `kubectl` : le self-heal annule la modification.
 
-Exemple : passer le position-tracker à une nouvelle version d'image.
+Exemple : on passe le position-tracker à une nouvelle version d'image.
 
-1. Récupérer la dernière version du dépôt : `git pull`.
-2. Dans `charts/fleetman-position-tracker/values.yaml`, changer le tag (toujours une version figée, jamais `latest`) :
+1. On récupère la dernière version du dépôt : `git pull`.
+2. Dans `charts/fleetman-position-tracker/values.yaml`, on change le tag, toujours une version figée et jamais `latest` :
    ```yaml
    image:
      repository: supinfo4kube/position-tracker
      tag: "1.1.0"   # remplacer par la nouvelle version
    ```
-   Même principe pour le nombre de réplicas (`replicaCount`) ou une variable d'environnement (`env`).
-3. Vérifier les charts : `.\scripts\lint-charts.ps1` (Windows) ou `./scripts/lint-charts.sh` (macOS/Linux).
-4. Commiter et pousser :
+   On procède de la même façon pour le nombre de réplicas (`replicaCount`) ou une variable d'environnement (`env`).
+3. On vérifie les charts : `.\scripts\lint-charts.ps1` sous Windows, `./scripts/lint-charts.sh` sous macOS/Linux.
+4. On commite et on pousse :
    ```bash
    git commit -am "feat(tracker): passe le position-tracker en version x.y.z"
    git push
    ```
-5. Argo CD déploie le changement en 30 s au plus (ou immédiatement avec *Refresh* dans l'interface). Le Deployment remplace les Pods progressivement (rolling update) : un nouveau Pod doit être prêt avant que l'ancien soit arrêté, le service reste disponible.
-6. Vérifier :
+5. Argo CD déploie le changement en 30 s au plus, ou tout de suite avec *Refresh* dans l'interface. Le Deployment remplace les Pods un par un (rolling update) : l'ancien Pod n'est arrêté qu'une fois le nouveau prêt, donc le service ne s'interrompt pas.
+6. On vérifie le résultat :
    ```bash
    kubectl get application fleetman-position-tracker -n argocd
    kubectl get pods -n fleetman -l app.kubernetes.io/name=fleetman-position-tracker
    ```
 
 **Retour arrière** : `git revert <commit>` puis `git push` ; Argo CD redéploie la version précédente.
+
 ## 6. Choix techniques
 ### 6.1 Library chart et charts
 ### 6.2 Configuration des microservices
+
+**Profil imposé** : le simulator, le tracker et l'api-gateway sont des applications Spring Boot (`supinfo4kube/*:1.1.0`) lancées avec le profil `production-microservice`. Ce profil cherche les autres services dans le namespace `default` (`*.default.svc.cluster.local`), alors que l'application tourne dans `fleetman`. Plutôt que de reconstruire les images, on remplace ces adresses par des **variables d'environnement** : Spring lit `SPRING_DATA_MONGODB_HOST` comme la propriété `spring.data.mongodb.host`.
+
+| Composant | Propriété du profil | Variable qui la remplace |
+|---|---|---|
+| simulator, tracker | `spring.activemq.broker-url` | `SPRING_ACTIVEMQ_BROKER_URL` |
+| tracker | `spring.data.mongodb.host` | `SPRING_DATA_MONGODB_HOST` |
+| api-gateway | `position-tracker-url` | `POSITION_TRACKER_URL` |
+
+Les valeurs sont dans le `values.yaml` de chaque chart (`env`), sous la forme `<service>.fleetman.svc.cluster.local`.
+
+Le tracker doit aussi s'authentifier auprès de MongoDB. L'utilisateur et le mot de passe sont lus dans le Secret `fleetman-mongodb-credentials` (`envFromSecret`, voir 6.3), jamais écrits dans les values. On ajoute `SPRING_DATA_MONGODB_AUTHENTICATIONDATABASE=admin`, car MongoDB crée l'utilisateur dans la base `admin`.
+
+**Nombre de réplicas** :
+
+- **position-simulator : 1**. Deux simulateurs enverraient chaque position en double ;
+- **position-tracker et api-gateway : 2**. Toutes les requêtes de la web-app passent par eux : si un réplica tombe, l'autre continue de répondre.
+
+Dès qu'un composant a plus d'un réplica, la library chart répartit ses Pods sur des nœuds différents (`topologySpreadConstraints`) et ajoute un PodDisruptionBudget `minAvailable: 1` (voir section 7).
+
+**Sondes** du tracker et de l'api-gateway :
+
+- `startupProbe` (TCP sur le port 8080, toutes les 5 s, 30 essais) : Spring Boot a jusqu'à 150 s pour démarrer avant que les autres sondes prennent le relais ;
+- `readinessProbe` (HTTP sur `/vehicles/` pour le tracker, `/` pour l'api-gateway) : le Pod ne reçoit du trafic que si l'API répond vraiment ;
+- `livenessProbe` (TCP sur le port 8080) : Kubernetes redémarre le conteneur s'il ne répond plus. On teste le port et pas l'API : si MongoDB tombe, le tracker ne doit pas redémarrer en boucle, il n'y est pour rien.
+
+Le simulator n'a ni Service ni sonde : il n'ouvre aucun port et personne ne l'appelle. Si Java s'arrête, le conteneur s'arrête aussi et Kubernetes le relance (`restartPolicy: Always`).
+
+**Ressources** : les requests (`100m` CPU, `384Mi` de mémoire, `256Mi` pour le simulator) servent au placement des Pods ; les limits (`1` CPU, `512Mi`, `384Mi` pour le simulator) empêchent un service d'accaparer le nœud. La limite CPU est large pour que Java démarre vite.
+
 ### 6.3 Stockage et secrets
 
 **MongoDB** (`charts/fleetman-mongodb`) :
