@@ -1,8 +1,0 @@
-# Ressource de démonstration du prune : elle sera retirée de Git, et Argo CD la supprimera du cluster.
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: demo-prune
-  namespace: fleetman
-data:
-  message: "preuve du prune"
