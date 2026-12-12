@@ -345,6 +345,38 @@ Conclusion : la persistance de MongoDB est assurée, pas sa haute disponibilité
 
 ## 8. Preuves de fonctionnement
 
+### Charts : helm lint sans erreur
+
+Le script récupère la library chart (`helm dependency build`) puis lance `helm lint` sur chacun des 6 charts. Le seul message est une information (pas d'icône dans `Chart.yaml`), sans avertissement ni erreur :
+
+```text
+> .\scripts\lint-charts.ps1
+==> Linting (...)\charts\fleetman-api-gateway
+[INFO] Chart.yaml: icon is recommended
+
+1 chart(s) linted, 0 chart(s) failed
+==> Linting (...)\charts\fleetman-mongodb
+[INFO] Chart.yaml: icon is recommended
+
+1 chart(s) linted, 0 chart(s) failed
+==> Linting (...)\charts\fleetman-position-simulator
+[INFO] Chart.yaml: icon is recommended
+
+1 chart(s) linted, 0 chart(s) failed
+==> Linting (...)\charts\fleetman-position-tracker
+[INFO] Chart.yaml: icon is recommended
+
+1 chart(s) linted, 0 chart(s) failed
+==> Linting (...)\charts\fleetman-queue
+[INFO] Chart.yaml: icon is recommended
+
+1 chart(s) linted, 0 chart(s) failed
+==> Linting (...)\charts\fleetman-web-app
+[INFO] Chart.yaml: icon is recommended
+
+1 chart(s) linted, 0 chart(s) failed
+```
+
 ### Application déployée
 
 Sur le cluster du groupe (celui qui détient la clé Sealed Secrets), le 12/12 : les 10 Applications sont synchronisées et en bonne santé, les Pods répliqués sont sur des workers différents, et aucun Pod ne tourne sur le control-plane.
