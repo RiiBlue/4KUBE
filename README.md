@@ -4,9 +4,130 @@ Dépôt distant : https://github.com/RiiBlue/4KUBE (privé, accès en lecture do
 Équipe : Evan Gesret, Antoine Julien, Martin Crocquevieille, Andrea Coustenoble 
 
 ## 1. Architecture
+
+L'application Fleetman suit en temps réel des véhicules sur une carte. Elle est déployée en **GitOps** sur un cluster kind : le dépôt Git est la seule source de vérité, et Argo CD applique au cluster tout ce qui est poussé sur `main`.
+
+```
+                       Navigateur : http://localhost:30080
+                                     │
+┌──────────────────────────── cluster kind "fleetman" ────────────────────────────┐
+│ control-plane (port 30080)      worker          worker2         worker3          │
+│                                                                                  │
+│ envoy-gateway-system : Service NodePort 30080 ──► Pods Envoy (Gateway)           │
+│                                                        │ HTTPRoute               │
+│ fleetman (Pod Security Standard restricted + NetworkPolicies) :                  │
+│    web-app (x2) ──/api/──► api-gateway (x2) ──► position-tracker (x2)            │
+│                                                   │            │                 │
+│    position-simulator (x1) ──► queue (x1) ◄───────┘            ▼                 │
+│                                                         mongodb (x1, volume)     │
+│ argocd : Argo CD (déploie tout depuis GitHub)                                    │
+│ kube-system : contrôleur Sealed Secrets (déchiffre le Secret MongoDB)            │
+└──────────────────────────────────────────────────────────────────────────────────┘
+```
+
+| Composant | Rôle | Réplicas |
+|---|---|---|
+| `fleetman-position-simulator` | génère des positions de véhicules et les envoie à la queue | 1 |
+| `fleetman-queue` | ActiveMQ : transmet les positions du simulator au tracker | 1 |
+| `fleetman-position-tracker` | lit la queue, stocke les positions dans MongoDB, les sert par une API REST | 2 |
+| `fleetman-mongodb` | base de données, sur un volume persistant | 1 |
+| `fleetman-api-gateway` | API appelée par la web-app, relaie vers le tracker | 2 |
+| `fleetman-web-app` | site web (nginx), seul composant joint par la Gateway | 2 |
+
+Le cluster compte **1 control-plane et 3 workers** : le control-plane ne fait tourner aucune application (taint), et avec 3 workers les réplicas restent répartis sur deux nœuds même quand un worker tombe (section 7).
+
 ## 2. Organisation du dépôt et des charts
+
+```
+├── README.md
+├── docs/                         # captures et journaux des tests (preuves, section 8)
+├── bootstrap/                    # les seules étapes manuelles (section 4)
+│   ├── kind-config.yaml          # cluster : 1 control-plane + 3 workers
+│   ├── argocd-values.yaml        # values du chart Argo CD
+│   ├── root-app.yaml             # app of apps : l'unique kubectl apply
+│   └── sealed-secrets-cert.pem   # certificat public Sealed Secrets (sert à chiffrer)
+├── argocd/apps/                  # Applications Argo CD créées par la root app
+├── charts/
+│   ├── fleetman-lib/             # library chart commune
+│   └── fleetman-*/               # un chart par composant (6)
+├── platform/                     # hors charts : namespace, NetworkPolicies, Gateway, Secret chiffré
+└── scripts/lint-charts.ps1 / .sh # helm lint de tous les charts
+```
+
+- `charts/` contient ce qui est **paramétrable** : un dossier = un composant = une Application Argo CD, générée automatiquement par l'ApplicationSet.
+- `platform/` contient ce qui n'est **pas** un composant, en YAML brut.
+- `argocd/` décrit **ce que** Argo CD déploie et **dans quel ordre**.
+
+Chaque chart de composant ne contient que son `values.yaml` et des templates d'une ligne qui appellent la library chart, par exemple `{{ include "fleetman-lib.deployment" . }}` (voir 6.1).
+
 ## 3. Prérequis (outils et versions figées)
+
+| Outil | Version |
+|---|---|
+| Docker Desktop | au moins 8 Go de mémoire |
+| kind | v0.33.0 (image de nœud `kindest/node:v1.37.0`, figée par son empreinte) |
+| kubectl | v1.36 ou v1.37 |
+| Helm | v4.3.2 |
+| kubeseal | v0.41.2 (seulement pour chiffrer un nouveau mot de passe) |
+
+| Composant installé | Version figée |
+|---|---|
+| Argo CD (chart officiel `argo/argo-cd`) | 10.20.0 (Argo CD v3.6.3) |
+| Envoy Gateway (chart OCI `docker.io/envoyproxy/gateway-helm`) | 1.10.0 |
+| Sealed Secrets (chart `bitnami.github.io/sealed-secrets`) | 2.22.0 (contrôleur 0.41.2) |
+| MongoDB | `mongo:8.0.38` |
+| Images de l'application | `supinfo4kube/*:1.1.0` (x86-64) |
+
 ## 4. Procédure : d'un cluster vide à l'application
+
+Depuis la racine du dépôt :
+
+**1. Le cluster** (1 control-plane + 3 workers, CNI kindnet, port 30080 publié) :
+
+```bash
+kind create cluster --config bootstrap/kind-config.yaml
+kubectl get nodes
+```
+
+**2. Argo CD**, par son chart Helm officiel en version figée :
+
+```bash
+helm repo add argo https://argoproj.github.io/argo-helm
+helm repo update
+helm upgrade --install argocd argo/argo-cd --version 10.20.0 -n argocd --create-namespace -f bootstrap/argocd-values.yaml --wait
+```
+
+**3. L'accès d'Argo CD au dépôt privé.** Les identifiants ne sont jamais dans le dépôt : on les donne par une commande (jeton GitHub avec accès en lecture au dépôt) :
+
+```bash
+kubectl create secret generic repo-4kube -n argocd --from-literal=type=git --from-literal=url=https://github.com/RiiBlue/4KUBE.git --from-literal=username=<login-github> --from-literal=password=<jeton>
+kubectl label secret repo-4kube -n argocd argocd.argoproj.io/secret-type=repository
+```
+
+**4. Le Secret MongoDB** (seulement sur un autre cluster que le nôtre) : le SealedSecret du dépôt ne se déchiffre qu'avec la clé privée de notre cluster. Ailleurs, créer le Secret à la main avant l'étape 5, comme indiqué en 6.3. L'Application `fleetman-platform` reste alors `Degraded` (le SealedSecret ne peut pas être déchiffré), mais l'application fonctionne avec ce Secret.
+
+**5. L'unique commande** qui déploie tout le reste :
+
+```bash
+kubectl apply -f bootstrap/root-app.yaml
+kubectl get applications -n argocd -w
+```
+
+En 4 à 5 minutes (téléchargement des images compris), les 10 Applications sont `Synced` / `Healthy`.
+
+**6. Accès** :
+
+- application : **http://localhost:30080** ;
+- interface Argo CD : `kubectl port-forward svc/argocd-server -n argocd 8443:443`, puis https://localhost:8443 (compte `admin`, mot de passe initial lu dans le Secret `argocd-initial-admin-secret`, à changer puis supprimer).
+
+**Remarque d'exploitation** : le tracker relit toutes les positions d'un véhicule à chaque appel. Après plusieurs jours, la collection compte plus de 100 000 positions et l'API ralentit. Un index MongoDB, créé une fois sur les données, divise le temps de réponse par dix (de 10 s à moins d'1 s sur notre cluster) :
+
+```bash
+kubectl exec -n fleetman deploy/fleetman-mongodb -- bash -c 'mongosh -u "$MONGO_INITDB_ROOT_USERNAME" -p "$MONGO_INITDB_ROOT_PASSWORD" --authenticationDatabase admin --quiet --eval "db.getSiblingDB(\"test\").vehiclePosition.createIndex({name: 1, timestamp: -1})"'
+```
+
+La sonde de disponibilité du tracker laisse 5 s à l'API pour répondre, pour la même raison.
+
 ## 5. Modifier l'application (ex. changer une image)
 
 Tout passe par Git : Argo CD surveille la branche `main` et applique chaque nouveau commit (il vérifie toutes les 30 s, `timeout.reconciliation`). Inutile de modifier le cluster à la main avec `kubectl` : le self-heal annule la modification.
@@ -38,6 +159,21 @@ Exemple : on passe le position-tracker à une nouvelle version d'image.
 
 ## 6. Choix techniques
 ### 6.1 Library chart et charts
+
+Les 6 composants ont besoin des mêmes objets : Deployment, Service, PodDisruptionBudget, volume, labels et sécurité. Au lieu de les écrire 6 fois, ils sont écrits **une seule fois** dans la library chart `charts/fleetman-lib` (`type: library`). Elle ne s'installe pas seule : chaque chart de composant la déclare en dépendance (`repository: file://../fleetman-lib`) et appelle ses modèles avec `include`.
+
+| Fichier | Rôle |
+|---|---|
+| `_helpers.tpl` | labels standards `app.kubernetes.io/name`, `instance`, `version`, `managed-by` ; les labels de sélection (`name`, `instance`) ne changent jamais, car le `selector` d'un Deployment est immuable |
+| `_security.tpl` | securityContext commun (voir 6.4) ; seul l'UID est paramétrable, la sécurité ne peut pas être désactivée par un chart |
+| `_env.tpl` | variables d'environnement : valeurs simples (`env`) ou lues dans un Secret (`envFromSecret`) |
+| `_deployment.tpl` | Deployment ; tolérances de 30 s si un nœud tombe ; dès 2 réplicas, répartition sur des nœuds différents (`topologySpreadConstraints`) ; dossiers inscriptibles (`writableDirs`) en `emptyDir` ; volume persistant si besoin |
+| `_service.tpl` | Service `ClusterIP`, seulement si le composant est appelé par un autre |
+| `_pdb.tpl` | PodDisruptionBudget `minAvailable: 1`, automatique dès 2 réplicas |
+| `_pvc.tpl` | PersistentVolumeClaim `ReadWriteOnce` (MongoDB) |
+
+Ce qui varie d'un composant à l'autre est dans son `values.yaml` : image et tag figé, nombre de réplicas, ressources (requests et limits), ports, sondes, variables d'environnement, UID, dossiers inscriptibles, volume. Tous les charts passent `helm lint` sans erreur (`scripts/lint-charts.ps1`).
+
 ### 6.2 Configuration des microservices
 
 **Profil imposé** : le simulator, le tracker et l'api-gateway sont des applications Spring Boot (`supinfo4kube/*:1.1.0`) lancées avec le profil `production-microservice`. Ce profil cherche les autres services dans le namespace `default` (`*.default.svc.cluster.local`), alors que l'application tourne dans `fleetman`. Plutôt que de reconstruire les images, on remplace ces adresses par des **variables d'environnement** : Spring lit `SPRING_DATA_MONGODB_HOST` comme la propriété `spring.data.mongodb.host`.
@@ -151,6 +287,33 @@ Chemin d'une requête : `localhost:30080` → control-plane (NodePort) → Pod E
 
 Les ports sont ceux des conteneurs, pas ceux des Services. La queue et MongoDB n'appellent personne ; le simulator n'est appelé par personne ; aucun Pod ne sort vers Internet.
 ### 6.6 GitOps avec Argo CD
+
+**Principe** : tout ce qui tourne sur le cluster est décrit dans le dépôt, et on ne modifie jamais le cluster à la main. Argo CD, installé dans le cluster, lit la branche `main` et applique chaque commit.
+
+**Installation** : chart Helm officiel `argo/argo-cd` en version figée **10.20.0**. Réglages (`bootstrap/argocd-values.yaml`) :
+
+- Git est interrogé toutes les 30 s (`timeout.reconciliation`) ;
+- un contrôle de santé des Applications, pour que chaque vague de déploiement attende que la précédente soit prête ;
+- le dépôt OCI public d'Envoy Gateway (`docker.io/envoyproxy`) ;
+- SSO (dex) et notifications désactivés.
+
+Après l'installation, le mot de passe `admin` initial a été changé et son Secret supprimé. L'accès au dépôt privé est donné par commande (section 4) : aucun identifiant dans le dépôt.
+
+**App of apps + ApplicationSet** : l'Application racine `root` (`bootstrap/root-app.yaml`) est le seul `kubectl apply`. Elle déploie le dossier `argocd/apps/`, qui contient les autres Applications. L'ApplicationSet `fleetman-charts` crée **une Application par dossier de `charts/`** (sauf `fleetman-lib`) : ajouter un composant, c'est ajouter un dossier.
+
+| Vague | Application | Pourquoi dans cet ordre |
+|---|---|---|
+| -3 | `sealed-secrets`, `envoy-gateway` | installent les types `SealedSecret`, `Gateway`, `HTTPRoute` utilisés ensuite |
+| -2 | `fleetman-platform` (dossier `platform/`) | namespace restricted, NetworkPolicies, Gateway et Secret MongoDB prêts avant les applications |
+| -1 | `fleetman-charts` (ApplicationSet) | les 6 composants |
+
+**Synchronisation automatique** sur toutes les Applications : `automated: { prune: true, selfHeal: true }`. La root app, la plateforme et les charts réessaient en cas d'échec temporaire (`retry`).
+
+- **prune** : une ressource retirée du dépôt est supprimée du cluster ;
+- **self-heal** : une modification faite à la main sur le cluster est annulée.
+
+Les preuves sont en section 8.
+
 ## 7. Résistance à la perte d'un nœud worker
 
 ### Composants sans état
@@ -184,39 +347,116 @@ Conclusion : la persistance de MongoDB est assurée, pas sa haute disponibilité
 
 ### Application déployée
 
-Cluster recréé de zéro le 11/12 (kind, Argo CD, puis `kubectl apply -f bootstrap/root-app.yaml`). Ce cluster n'a pas la clé privée Sealed Secrets : le Secret MongoDB a été créé à la main (voir 6.3). C'est pourquoi `fleetman-platform`, et donc `root`, restent `Degraded`.
+Sur le cluster du groupe (celui qui détient la clé Sealed Secrets), le 12/12 : les 10 Applications sont synchronisées et en bonne santé, les Pods répliqués sont sur des workers différents, et aucun Pod ne tourne sur le control-plane.
 
 ```text
+> kubectl get nodes
+NAME                     STATUS   ROLES           AGE   VERSION
+fleetman-control-plane   Ready    control-plane   11d   v1.37.0
+fleetman-worker          Ready    <none>          11d   v1.37.0
+fleetman-worker2         Ready    <none>          11d   v1.37.0
+fleetman-worker3         Ready    <none>          11d   v1.37.0
+
 > kubectl get applications -n argocd
 NAME                          SYNC STATUS   HEALTH STATUS
 envoy-gateway                 Synced        Healthy
 fleetman-api-gateway          Synced        Healthy
 fleetman-mongodb              Synced        Healthy
-fleetman-platform             Synced        Degraded
+fleetman-platform             Synced        Healthy
 fleetman-position-simulator   Synced        Healthy
 fleetman-position-tracker     Synced        Healthy
 fleetman-queue                Synced        Healthy
 fleetman-web-app              Synced        Healthy
-root                          Synced        Degraded
+root                          Synced        Healthy
 sealed-secrets                Synced        Healthy
 
 > kubectl get pods -n fleetman -o wide
-NAME                                           READY   STATUS    RESTARTS   AGE   IP            NODE               NOMINATED NODE   READINESS GATES
-fleetman-api-gateway-744d8fb64d-5b474          1/1     Running   0          23m   10.244.1.9    fleetman-worker    <none>           <none>
-fleetman-api-gateway-744d8fb64d-p52lf          1/1     Running   0          41m   10.244.3.8    fleetman-worker2   <none>           <none>
-fleetman-mongodb-6fcdbdb6c9-fhw2j              1/1     Running   0          41m   10.244.3.9    fleetman-worker2   <none>           <none>
-fleetman-position-simulator-6774b95bfc-cgwhf   1/1     Running   0          28m   10.244.3.12   fleetman-worker2   <none>           <none>
-fleetman-position-tracker-5f6b79b4cd-rqtzv     1/1     Running   0          28m   10.244.3.11   fleetman-worker2   <none>           <none>
-fleetman-position-tracker-5f6b79b4cd-s5dxw     1/1     Running   0          23m   10.244.1.11   fleetman-worker    <none>           <none>
-fleetman-queue-7cb5fbd6bf-fmxjr                1/1     Running   0          23m   10.244.1.8    fleetman-worker    <none>           <none>
-fleetman-web-app-5497ddbf4-gwn58               1/1     Running   0          22m   10.244.2.11   fleetman-worker3   <none>           <none>
-fleetman-web-app-5497ddbf4-ljtmr               1/1     Running   0          23m   10.244.1.7    fleetman-worker    <none>           <none>
-fleetman-web-app-5497ddbf4-lpb7r               1/1     Running   0          28m   10.244.3.10   fleetman-worker2   <none>           <none>
+NAME                                           READY   STATUS    RESTARTS      AGE     IP           NODE
+fleetman-api-gateway-744d8fb64d-7wvgz          1/1     Running   1 (13m ago)   2d23h   10.244.2.5   fleetman-worker3
+fleetman-api-gateway-744d8fb64d-7x2tm          1/1     Running   1 (13m ago)   2d23h   10.244.1.6   fleetman-worker2
+fleetman-mongodb-6fcdbdb6c9-nt58g              1/1     Running   1 (13m ago)   2d23h   10.244.3.7   fleetman-worker
+fleetman-position-simulator-6774b95bfc-m4bw5   1/1     Running   1 (13m ago)   2d23h   10.244.1.4   fleetman-worker2
+fleetman-position-tracker-6d85785d78-k6vh9     1/1     Running   0             2m11s   10.244.2.8   fleetman-worker3
+fleetman-position-tracker-6d85785d78-xzqlv     1/1     Running   0             2m24s   10.244.1.9   fleetman-worker2
+fleetman-queue-7cb5fbd6bf-47qml                1/1     Running   1 (13m ago)   2d23h   10.244.2.3   fleetman-worker3
+fleetman-web-app-5497ddbf4-jww9m               1/1     Running   2 (12m ago)   2d23h   10.244.1.5   fleetman-worker2
+fleetman-web-app-5497ddbf4-szj6m               1/1     Running   2 (12m ago)   2d23h   10.244.3.8   fleetman-worker
 ```
+
+Les redémarrages (`RESTARTS`) viennent d'un arrêt de Docker Desktop : au retour, Kubernetes a relancé tous les conteneurs sans intervention.
 
 La web-app sur http://localhost:30080 :
 
 ![Web-app Fleetman](docs/web-app.png)
+
+### GitOps : un commit déploie un changement
+
+Le commit `56b1e99` passe `replicaCount` de 2 à 3 dans `charts/fleetman-web-app/values.yaml`, sans aucune commande sur le cluster. Il est poussé à 18:07 ; Argo CD le déploie à 18:08:02 (17:08:02 UTC) :
+
+```text
+> git log --oneline -1 -- charts/fleetman-web-app/values.yaml
+56b1e99 test(gitops): passe web-app à 3 réplicas pour prouver le déploiement par commit
+
+> kubectl get application fleetman-web-app -n argocd -o jsonpath='{range .status.history[*]}{.revision}  {.deployedAt}{"\n"}{end}'
+d14c1260744a17381cd3b47843c23f61ee2ec93d  2026-12-09T16:54:32Z
+56b1e99ee453957601420c3a9b65a3bbcd023b9b  2026-12-09T17:08:02Z
+
+> kubectl get deployment fleetman-web-app -n fleetman
+NAME               READY   UP-TO-DATE   AVAILABLE   AGE
+fleetman-web-app   3/3     3            3           2d23h
+```
+
+Le retour à 2 réplicas a été fait de la même façon, par un commit (`28be351`) :
+
+```text
+> kubectl get application fleetman-web-app -n argocd
+NAME               SYNC     HEALTH    REVISION
+fleetman-web-app   Synced   Healthy   85ae81b2aa6c9b7c7d7d3ab1d3256d8e677f3b8c
+
+> kubectl get deployment fleetman-web-app -n fleetman
+NAME               READY   UP-TO-DATE   AVAILABLE   AGE
+fleetman-web-app   2/2     2            2           2d23h
+```
+
+### GitOps : une modification manuelle est corrigée (self-heal)
+
+On passe l'api-gateway à 5 réplicas à la main, puis on supprime une NetworkPolicy. Argo CD remet les deux dans l'état décrit par Git :
+
+```text
+> kubectl scale deployment fleetman-api-gateway -n fleetman --replicas=5   # 18:04:41
+deployment.apps/fleetman-api-gateway scaled
+18:04:43  replicas demandés = 2
+18:04:45  replicas demandés = 2
+
+> kubectl delete networkpolicy mongodb -n fleetman   # 18:04:50
+networkpolicy.networking.k8s.io "mongodb" deleted from fleetman namespace
+> kubectl get networkpolicy mongodb -n fleetman      # 18:05:02
+NAME      POD-SELECTOR                              AGE
+mongodb   app.kubernetes.io/name=fleetman-mongodb   12s
+```
+
+Le nombre de réplicas revient à 2 en moins de 2 s, et la NetworkPolicy est recréée en 12 s.
+
+### GitOps : une ressource retirée du dépôt est supprimée (prune)
+
+Le commit `85ae81b` ajoute une ConfigMap de test `platform/demo-prune.yaml` ; Argo CD la crée :
+
+```text
+> kubectl get configmap demo-prune -n fleetman
+NAME         DATA   AGE
+demo-prune   1      35s
+```
+
+Le commit `c89e8a5` retire le fichier du dépôt ; Argo CD supprime la ConfigMap du cluster :
+
+```text
+> kubectl get application fleetman-platform -n argocd
+NAME                SYNC     HEALTH    REVISION
+fleetman-platform   Synced   Healthy   c89e8a5cf66ae061b81f8ca406c0605dbe22c5b3
+
+> kubectl get configmap demo-prune -n fleetman
+Error from server (NotFound): configmaps "demo-prune" not found
+```
 
 ### Perte d'un worker
 
@@ -280,6 +520,45 @@ node/fleetman-worker3 drained
 > (Get-Content docs/ha-drain.log).Count
 49
 ```
+
+### Persistance de MongoDB
+
+On écrit un document témoin dans MongoDB, on supprime le Pod, et le nouveau Pod retrouve le document sur le même volume (`mongosh test ...` désigne `mongosh test -u $MONGO_INITDB_ROOT_USERNAME -p $MONGO_INITDB_ROOT_PASSWORD --authenticationDatabase admin --quiet` : les identifiants sont lus dans le Pod, jamais affichés).
+
+```text
+> kubectl get pvc,pods -n fleetman -l app.kubernetes.io/name=fleetman-mongodb -o wide
+NAME                                          STATUS   VOLUME                                     CAPACITY   ACCESS MODES   STORAGECLASS
+persistentvolumeclaim/fleetman-mongodb-data   Bound    pvc-0ad42ffd-5136-4da6-a7ca-566b2a141a83   1Gi        RWO            standard
+NAME                                    READY   STATUS    RESTARTS      AGE   IP           NODE
+pod/fleetman-mongodb-6fcdbdb6c9-nt58g   1/1     Running   1 (61m ago)   3d    10.244.3.7   fleetman-worker
+
+> 'db.preuve.insertOne({ message: "persistance MongoDB", date: new Date() }); db.vehiclePosition.countDocuments()' | kubectl exec -i -n fleetman deploy/fleetman-mongodb -- sh -c 'mongosh test ...'
+160620
+
+> kubectl delete pod -n fleetman -l app.kubernetes.io/name=fleetman-mongodb          # 18:36:22
+pod "fleetman-mongodb-6fcdbdb6c9-nt58g" deleted from fleetman namespace
+> kubectl wait --for=condition=Ready pod -n fleetman -l app.kubernetes.io/name=fleetman-mongodb --timeout=180s
+pod/fleetman-mongodb-6fcdbdb6c9-7nztg condition met
+
+> kubectl get pvc,pods -n fleetman -l app.kubernetes.io/name=fleetman-mongodb -o wide
+NAME                                          STATUS   VOLUME                                     CAPACITY   ACCESS MODES   STORAGECLASS
+persistentvolumeclaim/fleetman-mongodb-data   Bound    pvc-0ad42ffd-5136-4da6-a7ca-566b2a141a83   1Gi        RWO            standard
+NAME                                    READY   STATUS    RESTARTS   AGE   IP           NODE
+pod/fleetman-mongodb-6fcdbdb6c9-7nztg   1/1     Running   0          6s    10.244.3.9   fleetman-worker
+
+> 'db.vehiclePosition.countDocuments()' | kubectl exec -i -n fleetman deploy/fleetman-mongodb -- sh -c 'mongosh test ...'
+160621
+> 'db.preuve.find()' | kubectl exec -i -n fleetman deploy/fleetman-mongodb -- sh -c 'mongosh test ...'
+[
+  {
+    _id: ObjectId('6b1d8615d98d6dad418bf6bd'),
+    message: 'persistance MongoDB',
+    date: ISODate('2026-12-12T17:36:21.980Z')
+  }
+]
+```
+
+Le Pod a changé (`nt58g` → `7nztg`), mais le PVC et le volume sont les mêmes. Le document témoin, écrit à 18:36:21 (17:36:21 UTC) juste avant la suppression, est retrouvé, et les 160 620 positions aussi. Les données survivent à la suppression du Pod grâce au PVC. C'est de la **persistance**, pas de la haute disponibilité : le volume reste lié à `fleetman-worker` (voir 6.3 et 7).
 
 ### Profil restricted, non-root, lecture seule
 
