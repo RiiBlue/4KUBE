@@ -385,9 +385,15 @@ fleetman-web-app-5497ddbf4-szj6m               1/1     Running   2 (12m ago)   2
 
 Les redémarrages (`RESTARTS`) viennent d'un arrêt de Docker Desktop : au retour, Kubernetes a relancé tous les conteneurs sans intervention.
 
-La web-app sur http://localhost:30080 :
+Argo CD : les 10 Applications sont `Synced` et `Healthy` :
 
-![Web-app Fleetman](docs/web-app.png)
+![Argo CD, Applications 1 à 8](docs/img/argoCD1.png)
+
+![Argo CD, Applications 7 à 10](docs/img/argoCD2.png)
+
+La web-app sur http://localhost:30080, à travers la Gateway :
+
+![Web-app Fleetman](docs/img/Application.png)
 
 ### GitOps : un commit déploie un changement
 
