@@ -1,5 +1,5 @@
 # Application web (nginx) exposée uniquement par la Gateway.
-replicaCount: 3
+replicaCount: 2
 image:
   repository: supinfo4kube/web-app
   tag: "1.1.0"
