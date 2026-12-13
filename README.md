@@ -97,14 +97,26 @@ helm repo update
 helm upgrade --install argocd argo/argo-cd --version 10.20.0 -n argocd --create-namespace -f bootstrap/argocd-values.yaml --wait
 ```
 
-**3. L'accès d'Argo CD au dépôt privé.** Les identifiants ne sont jamais dans le dépôt : on les donne par une commande (jeton GitHub avec accès en lecture au dépôt) :
+**3. L'accès d'Argo CD au dépôt privé.** Argo CD télécharge les fichiers du projet **depuis GitHub** (même si vous avez le zip). Le dépôt étant privé, il lui faut un **jeton GitHub** personnel, qui remplace le mot de passe. Il n'est jamais écrit dans le dépôt : chacun utilise le sien.
+
+1. Accepter l'invitation au dépôt `RiiBlue/4KUBE` (e-mail de GitHub, ou https://github.com/RiiBlue/4KUBE/invitations).
+2. Créer le jeton : GitHub → photo de profil → **Settings** → **Developer settings** → **Personal access tokens** → **Tokens (classic)** → **Generate new token (classic)**. Cocher la portée **`repo`**, choisir une expiration courte (7 jours suffisent), puis **Generate token** et copier la valeur (`ghp_…`), affichée une seule fois.
+   Il faut un jeton **classic** : un jeton *fine-grained* ne peut pas viser un dépôt qui appartient à un autre compte personnel.
+3. Le donner à Argo CD, en remplaçant `<login-github>` par votre identifiant GitHub et `<jeton>` par la valeur copiée :
 
 ```bash
 kubectl create secret generic repo-4kube -n argocd --from-literal=type=git --from-literal=url=https://github.com/RiiBlue/4KUBE.git --from-literal=username=<login-github> --from-literal=password=<jeton>
 kubectl label secret repo-4kube -n argocd argocd.argoproj.io/secret-type=repository
 ```
 
-**4. Le Secret MongoDB** (seulement sur un autre cluster que le nôtre) : le SealedSecret du dépôt ne se déchiffre qu'avec la clé privée de notre cluster. Ailleurs, créer le Secret à la main avant l'étape 5, comme indiqué en 6.3. L'Application `fleetman-platform` reste alors `Degraded` (le SealedSecret ne peut pas être déchiffré), mais l'application fonctionne avec ce Secret.
+Le jeton ne sert qu'à lire le dépôt ; il peut être supprimé sur GitHub après la correction.
+
+**4. Le Secret MongoDB.** Le SealedSecret du dépôt ne se déchiffre qu'avec la clé privée de **notre** cluster. Sur un autre cluster, créez le Secret vous-même, **avant** l'étape 5 (mot de passe au choix, gardez les noms `username` et `password`) :
+
+```bash
+kubectl create namespace fleetman
+kubectl create secret generic fleetman-mongodb-credentials -n fleetman --from-literal=username=fleetman-admin --from-literal=password=<au-choix>
+```
 
 **5. L'unique commande** qui déploie tout le reste :
 
@@ -113,12 +125,22 @@ kubectl apply -f bootstrap/root-app.yaml
 kubectl get applications -n argocd -w
 ```
 
-En 4 à 5 minutes (téléchargement des images compris), les 10 Applications sont `Synced` / `Healthy`.
+En 4 à 5 minutes (téléchargement des images compris), les Applications sont déployées :
+
+- sur **notre** cluster : les 10 Applications sont `Synced` / `Healthy` (preuve en section 8) ;
+- sur **un autre** cluster : 8 Applications `Healthy`, et `fleetman-platform` puis `root` en `Degraded`. C'est **attendu** : le SealedSecret ne peut pas être déchiffré sans notre clé privée. L'application fonctionne quand même, avec le Secret créé à l'étape 4.
 
 **6. Accès** :
 
 - application : **http://localhost:30080** ;
-- interface Argo CD : `kubectl port-forward svc/argocd-server -n argocd 8443:443`, puis https://localhost:8443 (compte `admin`, mot de passe initial lu dans le Secret `argocd-initial-admin-secret`, à changer puis supprimer).
+- interface Argo CD :
+
+```bash
+kubectl get secret argocd-initial-admin-secret -n argocd -o jsonpath="{.data.password}" | base64 --decode; echo
+kubectl port-forward svc/argocd-server -n argocd 8443:443
+```
+
+La première commande affiche le mot de passe initial du compte `admin`. Ouvrir ensuite https://localhost:8443 (accepter l'avertissement du certificat autosigné) et se connecter en `admin`.
 
 **Remarque d'exploitation** : le tracker relit toutes les positions d'un véhicule à chaque appel. Après plusieurs jours, la collection compte plus de 100 000 positions et l'API ralentit. Un index MongoDB, créé une fois sur les données, divise le temps de réponse par dix (de 10 s à moins d'1 s sur notre cluster) :
 
